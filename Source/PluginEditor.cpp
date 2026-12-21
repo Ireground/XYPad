@@ -23,7 +23,8 @@ XYPadEditor::XYPadEditor (XYPadProcessor& p) : AudioProcessorEditor (p), proc (p
 
 XYPadEditor::~XYPadEditor()
 {
-    if (active.kind == Pad) for (int a = 0; a < 2; ++a) proc.axis (a)->endChangeGesture();
+    if (padGesture) for (int a = 0; a < 2; ++a) proc.axis (a)->endChangeGesture();
+    proc.held = false;
 }
 
 void XYPadEditor::applySize (float s)
@@ -150,6 +151,12 @@ void XYPadEditor::checkLearn()
 //==============================================================================
 XYPadEditor::Hit XYPadEditor::hitAt (P p) const
 {
+    if (motionPanel().contains (p))
+    {
+        const auto ctls = motionCtls();
+        for (int i = 0; i < (int) ctls.size(); ++i) if (ctls[(size_t) i].area.contains (p)) return { MCtl, i };
+        return {};
+    }
     if (pad().contains (p)) return { Pad };
     if (powerArea().expanded (3).contains (p)) return { Power };
     if (scaleArea().contains (p)) return { ScaleBtn };
@@ -188,6 +195,7 @@ void XYPadEditor::mouseEnter (const MouseEvent&)
 void XYPadEditor::mouseMove (const MouseEvent& e)
 {
     const auto h = hitAt (pos (e));
+    if (drawingOn() && proc.drawStyle == 1) { lineHover = h.kind == Pad ? padPoint (pos (e)) : P (-1, -1); repaint(); }
     setMouseCursor (h.kind == Pad ? MouseCursor::CrosshairCursor : h.kind == None ? MouseCursor::NormalCursor : MouseCursor::PointingHandCursor);
     if (! (h == hover)) { hover = h; repaint(); }
 }
@@ -229,10 +237,29 @@ void XYPadEditor::mouseDown (const MouseEvent& e)
 
     switch (active.kind)
     {
+        case MCtl:
+        {
+            const auto ctls = motionCtls();
+            const auto& c = ctls[(size_t) i];
+            if (c.knob) knobValue = c.get();
+            else { if (c.click) c.click(); active = {}; }
+            break;
+        }
         case Pad:
         {
             if (e.mods.isPopupMenu()) { active = {}; return; }
+            if (drawingOn())
+            {
+                const auto q = padPoint (p);
+                if (proc.drawStyle == 0) stroke = { q };
+                else if (stroke.size() >= 3 && q.getDistanceFrom (stroke.front()) < 0.03f) { stroke.push_back (stroke.front()); finishDrawing(); active = {}; }
+                else stroke.push_back (q);
+                break;
+            }
+            if (proc.mode() != motion::hand) proc.held = true;
+            flick.clear();
             for (int a = 0; a < 2; ++a) proc.axis (a)->beginChangeGesture();
+            padGesture = true;
             lockAxis = -1; lockSum = {};
             virt = { proc.axis (0)->getValue(), proc.axis (1)->getValue() };
             if (! e.mods.isShiftDown() && ! e.mods.isCtrlDown())       // Shift and Ctrl carry on from where the dot is
@@ -241,6 +268,7 @@ void XYPadEditor::mouseDown (const MouseEvent& e)
                 virt = { jlimit (0.0f, 1.0f, (p.x - r.getX()) / r.getWidth()), jlimit (0.0f, 1.0f, (r.getBottom() - p.y) / r.getHeight()) };
                 sendPad();
             }
+            flick.push_back ({ Time::getMillisecondCounterHiRes(), virt });
             break;
         }
         case Power:    setParam ("on", proc.isOn() ? 0.0f : 1.0f); break;
@@ -284,7 +312,26 @@ void XYPadEditor::mouseDrag (const MouseEvent& e)
 {
     const auto p = pos (e), d = p - last;
     last = p;
-    if (active.kind == Pad) { movePad (d, e.mods.isShiftDown(), e.mods.isCtrlDown()); return; }
+    if (active.kind == Pad && drawingOn())
+    {
+        if (proc.drawStyle == 0) { const auto q = padPoint (p); if (stroke.empty() || q.getDistanceFrom (stroke.back()) > 0.004f) stroke.push_back (q); }
+        repaint(); return;
+    }
+    if (active.kind == Pad)
+    {
+        movePad (d, e.mods.isShiftDown(), e.mods.isCtrlDown());
+        const double t = Time::getMillisecondCounterHiRes();
+        flick.push_back ({ t, P (jlimit (0.0f, 1.0f, virt.x), jlimit (0.0f, 1.0f, virt.y)) });
+        while (flick.size() > 2 && t - flick.front().first > 80) flick.pop_front();
+        return;
+    }
+    if (active.kind == MCtl)
+    {
+        const auto ctls = motionCtls();
+        const auto& c = ctls[(size_t) active.index];
+        if (c.knob) { knobValue = jlimit (0.0f, 1.0f, knobValue + (d.x - d.y) * (e.mods.isShiftDown() ? 0.0012f : 0.006f)); c.set (knobValue); repaint(); }
+        return;
+    }
     if (active.kind == Glide)
     {
         glideDrag = jlimit (0.0f, 1.0f, glideDrag + (d.x - d.y) * (e.mods.isShiftDown() ? 0.0012f : 0.006f));
@@ -307,10 +354,34 @@ void XYPadEditor::mouseDrag (const MouseEvent& e)
 
 void XYPadEditor::mouseUp (const MouseEvent& e)
 {
+    if (active.kind == Pad && drawingOn())
+    {
+        if (proc.drawStyle == 0) finishDrawing();
+        active = {}; repaint(); return;
+    }
     if (active.kind == Pad)
     {
-        if (proc.apvts.getParameter ("spring")->getValue() > 0.5f) { virt = { 0.5f, 0.5f }; sendPad(); }     // recorded too, as one move
-        for (int a = 0; a < 2; ++a) proc.axis (a)->endChangeGesture();
+        const int m = proc.mode();
+        if (m == motion::hand && proc.apvts.getParameter ("spring")->getValue() > 0.5f) { virt = { 0.5f, 0.5f }; sendPad(); }     // recorded too, as one move
+        if (m == motion::bounce && flick.size() >= 2)
+        {
+            // a flick throws the ball: its direction and speed become the throw
+            const double now = Time::getMillisecondCounterHiRes(), dt = jmax (1.0, flick.back().first - flick.front().first) / 1000.0;
+            const auto dv = flick.back().second - flick.front().second;
+            const double speed = std::hypot (dv.x, dv.y) / dt;
+            if (now - flick.back().first < 60 && speed > 0.6)
+            {
+                auto setP = [this] (const char* id, float v) { auto* q = proc.apvts.getParameter (id); q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (v)); q->endChangeGesture(); };
+                float ang = (float) radiansToDegrees (std::atan2 (dv.y, dv.x));
+                if (ang < 0) ang += 360;
+                setP ("bAngle", ang);
+                if (proc.value ("bSync") > 0.5f) setP ("bDiv", (float) motion::nearestDivision (proc.bpmNow.load() / 60.0 / speed));
+                else setP ("bRate", (float) jlimit (0.02, 20.0, speed));
+                proc.rethrow = true;
+            }
+        }
+        if (std::exchange (padGesture, false)) for (int a = 0; a < 2; ++a) proc.axis (a)->endChangeGesture();
+        proc.held = false;
     }
     if (active.kind == Glide) proc.apvts.getParameter ("glide")->endChangeGesture();
     if ((active.kind == RangeStart || active.kind == RangeEnd || active.kind == RangeBody) && pos (e).getDistanceFrom (dragFrom) > 0.5f)
@@ -323,6 +394,8 @@ void XYPadEditor::mouseUp (const MouseEvent& e)
 void XYPadEditor::mouseDoubleClick (const MouseEvent& e)
 {
     const auto h = hitAt (pos (e));
+    if (h.kind == Pad && drawingOn()) { if (proc.drawStyle == 1) finishDrawing(); repaint(); return; }
+    if (h.kind == MCtl) { const auto ctls = motionCtls(); if (ctls[(size_t) h.index].knob) ctls[(size_t) h.index].reset(); repaint(); return; }
     if (h.kind == Pad) { virt = { 0.5f, 0.5f }; sendPad(); }
     if (h.kind == Glide) { glideDrag = proc.apvts.getParameter ("glide")->getDefaultValue(); proc.apvts.getParameter ("glide")->setValueNotifyingHost (glideDrag); }
     if (h.kind == RangeStart || h.kind == RangeEnd || h.kind == RangeBody)
@@ -361,6 +434,37 @@ void XYPadEditor::drawPad (Graphics& g) const
         g.fillRect (in.getX() + f * in.getWidth() - w / 2, p.getY() + 4, w, p.getHeight() - 8);
         g.fillRect (p.getX() + 4, in.getY() + f * in.getHeight() - w / 2, p.getWidth() - 8, w);
     }
+    // where the dot is going
+    const auto future = preview();
+    g.saveState();
+    { Path clip; clip.addRoundedRectangle (p, 7.0f); g.reduceClipRegion (clip); }
+    if (future.size() > 1)
+    {
+        Path f;
+        for (size_t i = 0; i < future.size(); ++i) { const auto q = dotAt (future[i].x, future[i].y); if (i == 0) f.startNewSubPath (q); else f.lineTo (q); }
+        if (proc.mode() == motion::bounce)
+        {
+            Path dashed; const float dash[] = { 4.0f, 5.0f };
+            PathStrokeType (1.4f).createDashedStroke (dashed, f, dash, 2);
+            g.setColour (T.accent.withAlpha (0.35f * al)); g.fillPath (dashed);
+        }
+        else { g.setColour (T.accent.withAlpha (0.22f * al)); g.strokePath (f, PathStrokeType (2.0f, PathStrokeType::curved, PathStrokeType::rounded)); }
+    }
+    g.restoreState();
+    if (drawingOn())
+    {
+        Path f;
+        for (size_t i = 0; i < stroke.size(); ++i) { const auto q = dotAt (stroke[i].x, stroke[i].y); if (i == 0) f.startNewSubPath (q); else f.lineTo (q); }
+        if (proc.drawStyle == 1 && ! stroke.empty() && lineHover.x >= 0) f.lineTo (dotAt (lineHover.x, lineHover.y));
+        g.setColour (T.accent); g.strokePath (f, PathStrokeType (2.5f, PathStrokeType::curved, PathStrokeType::rounded));
+        if (proc.drawStyle == 1) for (auto& q : stroke) g.fillEllipse (R (7, 7).withCentre (dotAt (q.x, q.y)));
+        if (stroke.empty())
+        {
+            g.setColour (T.label); g.setFont (ui::font (14.0f));
+            g.drawText (proc.drawStyle == 0 ? "Draw a path with the mouse" : "Click point after point", p, Justification::centred, false);
+        }
+        return;
+    }
     const auto now = Time::getMillisecondCounter();
     for (size_t i = 1; i < trail.size(); ++i)
     {
@@ -368,11 +472,19 @@ void XYPadEditor::drawPad (Graphics& g) const
         g.setColour (T.accent.withAlpha (0.6f * age * al));
         g.drawLine ({ dotAt (trail[i - 1].x, trail[i - 1].y), dotAt (trail[i].x, trail[i].y) }, 1.0f + 3.5f * age);
     }
-    const auto dot = dotAt (proc.axis (0)->getValue(), proc.axis (1)->getValue()), ghost = dotAt (proc.live[0], proc.live[1]);
+    const bool moving = proc.mode() != motion::hand;
+    const auto centre = dotAt (proc.axis (0)->getValue(), proc.axis (1)->getValue()), ghost = dotAt (proc.live[0], proc.live[1]);
+    const auto dot = moving ? ghost : centre;
+    if (moving && active.kind != Pad)
+    {   // the centre (or the ball's start point): a small ring you can drag
+        g.setColour (T.text.withAlpha (0.7f * al)); g.drawEllipse (R (12, 12).withCentre (centre), 1.5f);
+        g.drawLine (centre.x - 9, centre.y, centre.x - 6, centre.y, 1.5f); g.drawLine (centre.x + 6, centre.y, centre.x + 9, centre.y, 1.5f);
+        g.drawLine (centre.x, centre.y - 9, centre.x, centre.y - 6, 1.5f); g.drawLine (centre.x, centre.y + 6, centre.x, centre.y + 9, 1.5f);
+    }
     g.setColour (T.accent.withAlpha (0.35f * al));
     g.fillRect (dot.x - 0.6f, p.getY() + 4, 1.2f, p.getHeight() - 8);
     g.fillRect (p.getX() + 4, dot.y - 0.6f, p.getWidth() - 8, 1.2f);
-    if (ghost.getDistanceFrom (dot) > 2) { g.setColour (T.accent.withAlpha (0.6f * al)); g.fillEllipse (R (9, 9).withCentre (ghost)); }
+    if (! moving && ghost.getDistanceFrom (dot) > 2) { g.setColour (T.accent.withAlpha (0.6f * al)); g.fillEllipse (R (9, 9).withCentre (ghost)); }
     const bool grab = active.kind == Pad;
     if (grab) { g.setColour (T.accent.withAlpha (0.22f)); g.fillEllipse (R (40, 40).withCentre (dot)); }
     g.setColour (T.inset); g.fillEllipse (R (24, 24).withCentre (dot));
@@ -388,9 +500,9 @@ void XYPadEditor::drawPad (Graphics& g) const
         if (s >= 0)
         {
             const auto& li = proc.links[(size_t) s];
-            t << "  " << li.name << "  " << proc.format (s, li.start + (li.end - li.start) * proc.axis (a)->getValue());
+            t << "  " << li.name << "  " << proc.format (s, li.start + (li.end - li.start) * (moving ? proc.live[a].load() : proc.axis (a)->getValue()));
         }
-        else t << "  " << roundToInt (proc.axis (a)->getValue() * 100) << " %";
+        else t << "  " << roundToInt ((moving ? proc.live[a].load() : proc.axis (a)->getValue()) * 100) << " %";
         if (a == 0) g.drawText (t, R (p.getX() + 10, p.getBottom() - 24, p.getWidth() - 20, 18), Justification::centredRight, true);
         else        g.drawText (t, R (p.getX() + 10, p.getY() + 6, p.getWidth() - 20, 18), Justification::centredLeft, true);
     }
@@ -497,13 +609,18 @@ String XYPadEditor::tip() const
 {
     switch (hover.kind)
     {
-        case Pad:      return "Shift: fine moves. Ctrl: straight lines. Double-click: centre.";
+        case MCtl:     { const auto c = motionCtls(); return hover.index < (int) c.size() ? c[(size_t) hover.index].tip : String(); }
+        case Pad:
+            if (drawingOn()) return proc.drawStyle == 0 ? "Hold the mouse down and draw. Let go to finish." : "Click to add points. Double-click, or click the first point, to finish.";
+            if (proc.mode() == motion::bounce) return "Grab the ball and flick it to throw it. Let go slowly: it carries on from there.";
+            if (proc.mode() != motion::hand) return "Drag to move the centre: the motion carries on around it.";
+            return "Shift: fine moves. Ctrl: straight lines. Double-click: centre.";
         case Power:    return "Off freezes everything where it is.";
         case ScaleBtn: return "Size of the whole window. You can also drag the corner.";
         case ThemeBtn: return "Skins and colours, shared with your other plugins.";
         case Size:     return hover.index == 0 ? "Small pad: tiny hand moves cover the full range." : hover.index == 1 ? "Medium pad." : "Large pad: more hand movement, so finer control.";
         case Glide:    return "How long the sound takes to follow the dot.";
-        case Spring:   return "On: the dot jumps back to the centre when you let go.";
+        case Spring:   return proc.mode() == motion::hand ? "On: the dot jumps back to the centre when you let go." : "Spring back works with Hand only.";
         case Centre:   return "Puts the dot in the middle.";
         case Assign:   return "Click, then turn the knob you want. Up to four per direction.";
         case Row:      return "Click to show this one on the edge of the pad.";
@@ -545,6 +662,7 @@ void XYPadEditor::paint (Graphics& g)
         drawGroup (g, a);
     }
     drawGlide (g);
+    drawMotion (g);
 
     // pad size: joined buttons
     g.setColour (T.label); g.setFont (ui::font (12.5f)); g.drawText ("Pad size", sizeArea().translated (0, -19).withHeight (17), Justification::centredLeft, false);
@@ -564,6 +682,7 @@ void XYPadEditor::paint (Graphics& g)
     button (g, centreArea(), "Centre", false, hover.kind == Centre);
 
     String line = message;
+    if (line.isEmpty() && drawingOn()) line = proc.drawStyle == 0 ? "Hold the mouse down on the pad and draw your path." : "Click points on the pad. Double-click, or click the first point, to finish.";
     if (line.isEmpty() && learning >= 0) line = String ("Turn the knob you want on ") + (learning == 0 ? "X" : "Y") + ". Click Assign again to cancel.";
     if (line.isEmpty()) line = tip();
     if (line.isEmpty())
@@ -572,4 +691,349 @@ void XYPadEditor::paint (Graphics& g)
              : "Automate X and Y to record your moves.";
     g.setColour (message.isNotEmpty() || learning >= 0 ? T.text : T.label); g.setFont (ui::font (12.5f));
     g.drawFittedText (line, R (14, H() - 33, W() - 28, 26).toNearestInt(), Justification::centredLeft, 2, 0.85f);
+}
+
+//==============================================================================
+//  Motion panel
+//==============================================================================
+XYPadEditor::Ctl XYPadEditor::paramKnob (R a, const String& label, const String& id, const String& tip, bool bipolar) const
+{
+    auto* p = proc.apvts.getParameter (id);
+    Ctl c; c.knob = true; c.area = a; c.text = label; c.tip = tip; c.bipolar = bipolar;
+    c.get = [p] { return p->getValue(); };
+    c.set = [p] (float v) { p->setValueNotifyingHost (jlimit (0.0f, 1.0f, v)); };
+    c.value = [p] { return p->getCurrentValueAsText(); };
+    c.reset = [p] { p->beginChangeGesture(); p->setValueNotifyingHost (p->getDefaultValue()); p->endChangeGesture(); };
+    return c;
+}
+
+XYPadEditor::Ctl XYPadEditor::paramButton (R a, const String& text, const String& id, float v, const String& tip, int group) const
+{
+    auto* p = proc.apvts.getParameter (id);
+    const float target = p->convertTo0to1 (v);
+    Ctl c; c.area = a; c.text = text; c.tip = tip; c.group = group;
+    const bool toggle = dynamic_cast<AudioParameterBool*> (p) != nullptr && group == 0;
+    c.on = std::abs (p->getValue() - target) < 1e-3f;
+    c.click = [p, target, toggle]
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (toggle && p->getValue() > 0.5f ? 0.0f : target);
+        p->endChangeGesture();
+    };
+    return c;
+}
+
+std::vector<XYPadEditor::Ctl> XYPadEditor::motionCtls() const
+{
+    using namespace motion;
+    auto* self = const_cast<XYPadEditor*> (this);
+    std::vector<Ctl> v;
+    const auto mp = motionPanel();
+    const int m = proc.mode();
+    const float x0 = mp.getX() + 10, y0 = mp.getY();
+    const char* modes[] = { "Hand", "LFO", "Bounce", "Shape" };
+    const char* modeTips[] = { "You move the dot.", "Two LFOs move the dot. Drag on the pad to move their centre.",
+                               "A ball that bounces off the walls. Flick it on the pad to throw it.", "The dot follows a shape. Drag on the pad to move it." };
+    for (int i = 0; i < 4; ++i)
+        v.push_back (paramButton ({ x0 + (float) (i % 2) * 76, y0 + 28 + (float) (i / 2) * 30, 72, 26 }, modes[i], "mode", (float) i, modeTips[i]));
+    if (m == hand) return v;
+
+    for (int i = 0; i < 3; ++i)
+        v.push_back (paramButton ({ x0 + (float) i * 49.3f, y0 + 110, 49.3f, 26 }, i == 0 ? (m == bounce ? "Play" : "Song") : i == 1 ? "Notes" : "Free", "restart", (float) i,
+            i == 0 ? (m == bounce ? String ("A new throw each time playback starts: renders sound like what you heard.") : String ("Locked to the song position: every play and render is the same."))
+                   : i == 1 ? String ("Starts again on every MIDI note.") : String ("Keeps running, never starts again."), 1));
+
+    const float rx = mp.getX() + 176, rw = mp.getRight() - 10 - rx, ry = y0 + 10;
+    if (m == lfo)
+    {
+        const float sw = (rw - 10) / 2;
+        for (int i = 0; i < 2; ++i)
+        {
+            const String id = "l" + String (i + 1);
+            const float sx = rx + (float) i * (sw + 10);
+            auto pw = paramButton ({ sx + 4, ry + 2, 22, 22 }, "", id + "On", 1, "Switches this LFO on or off.");
+            pw.icon = 1; v.push_back (pw);
+            const char* tg[] = { "X", "Y", "Both" };
+            for (int k = 0; k < 3; ++k) v.push_back (paramButton ({ sx + sw - 112 + (float) k * 36, ry + 2, 36, 22 }, tg[k], id + "Target", (float) k, "What this LFO moves.", 10 + i));
+            const float iw = (sw - 8) / 7;
+            for (int k = 0; k < numLfoShapes; ++k)
+            {
+                auto b = paramButton ({ sx + 4 + (float) k * iw, ry + 30, iw, 24 }, "", id + "Shape", (float) k, lfoShapeNames[k], 20 + i);
+                b.icon = 100 + k; v.push_back (b);
+            }
+            const bool sync = proc.value ((id + "Sync").toRawUTF8()) > 0.5f;
+            v.push_back (paramButton ({ sx + 4, ry + 82, 50, 24 }, "Sync", id + "Sync", 1, "On: the speed follows the song's tempo."));
+            const float kw = (sw - 62) / 3;
+            v.push_back (paramKnob ({ sx + 58, ry + 58, kw, 72 }, "Rate", id + (sync ? "Div" : "Rate"), "How fast it goes."));
+            v.push_back (paramKnob ({ sx + 58 + kw, ry + 58, kw, 72 }, "Depth", id + "Depth", "How far it moves the dot."));
+            v.push_back (paramKnob ({ sx + 58 + kw * 2, ry + 58, kw, 72 }, "Phase", id + "Phase", "Where it starts. Two sines at 90 degrees make a circle."));
+        }
+    }
+    else if (m == bounce)
+    {
+        const bool sync = proc.value ("bSync") > 0.5f;
+        const float kw = jmin (66.0f, (rw - 100) / 5);
+        v.push_back (paramKnob ({ rx, ry + 14, kw, 84 }, "Throw", sync ? "bDiv" : "bRate", "How hard it's thrown: the time to cross the pad once."));
+        v.push_back (paramKnob ({ rx + kw, ry + 14, kw, 84 }, "Angle", "bAngle", "The direction of the throw. 0 is right, 90 is up."));
+        v.push_back (paramKnob ({ rx + kw * 2, ry + 14, kw, 84 }, "Gravity", "bGravity", "Pulls the ball down (right) or up (left). Up makes great risers.", true));
+        v.push_back (paramKnob ({ rx + kw * 3, ry + 14, kw, 84 }, "Bounciness", "bBounce", "How much energy the ball keeps after hitting a wall."));
+        v.push_back (paramKnob ({ rx + kw * 4, ry + 14, kw, 84 }, "Accel", "bAccel", "Right: the ball keeps speeding up. Left: it slows down.", true));
+        const float bx = rx + kw * 5 + 6, bw = rw - kw * 5 - 6;
+        v.push_back (paramButton ({ bx, ry + 20, bw, 26 }, "Sync", "bSync", 1, "On: the throw follows the song's tempo."));
+        Ctl again; again.area = { bx, ry + 54, bw, 26 }; again.text = "Throw again"; again.tip = "Throws the ball again from the start point.";
+        again.click = [self] { self->proc.rethrow = true; };
+        v.push_back (again);
+    }
+    else
+    {
+        const bool drawn = (int) proc.value ("sShape") == drawShape, sync = proc.value ("sSync") > 0.5f;
+        const float tw = (rw - 7 * 5) / 8;
+        for (int k = 0; k < numShapes; ++k)
+        {
+            auto b = paramButton ({ rx + (float) k * (tw + 5), ry, tw, 40 }, "", "sShape", (float) k, k == drawShape ? "Draw your own path on the pad." : shapeNames[k]);
+            b.icon = 200 + k;
+            if (k == drawShape)
+            {
+                auto inner = b.click;
+                b.click = [self, inner] { inner(); if (! self->proc.hasPath()) { self->drawing = true; self->stroke.clear(); } };
+            }
+            v.push_back (b);
+        }
+        v.push_back (paramButton ({ rx, ry + 50, 75, 24 }, "One way", "sBoth", 0, "Goes to the end, then jumps back to the start.", 30));
+        v.push_back (paramButton ({ rx + 75, ry + 50, 75, 24 }, "Both ways", "sBoth", 1, "Goes to the end, then back again.", 30));
+        v.push_back (paramButton ({ rx, ry + 80, 72, 24 }, "Sync", "sSync", 1, "On: the speed follows the song's tempo."));
+        if (drawn)
+        {
+            Ctl d; d.area = { rx + 78, ry + 80, 72, 24 }; d.text = "Draw"; d.on = drawing; d.tip = "Draw a new path on the pad. Click again to cancel.";
+            d.click = [self] { self->drawing = ! self->drawing; self->stroke.clear(); };
+            v.push_back (d);
+            for (int k = 0; k < 2; ++k)
+            {
+                Ctl s; s.area = { rx + (float) k * 75, ry + 108, 75, 24 }; s.text = k == 0 ? "Freehand" : "Lines"; s.group = 31; s.on = proc.drawStyle == k;
+                s.tip = k == 0 ? "Draw with the mouse held down." : "Click point after point for straight lines. Double-click, or click the first point, to finish.";
+                s.click = [self, k] { self->proc.drawStyle = k; self->stroke.clear(); };
+                v.push_back (s);
+            }
+        }
+        const float kx = rx + 160, kw = jmin (64.0f, (rw - 160) / 3);
+        v.push_back (paramKnob ({ kx, ry + 46, kw, 84 }, "Rate", sync ? "sDiv" : "sRate", "How long one trip along the shape takes."));
+        v.push_back (paramKnob ({ kx + kw, ry + 46, kw, 84 }, "Size", "sSize", "How big the shape is. Drag on the pad to move it."));
+        if (drawn)
+        {
+            Ctl k; k.knob = true; k.area = { kx + kw * 2, ry + 46, kw, 84 }; k.text = "Smooth"; k.tip = "Rounds off the drawn path.";
+            k.get = [self] { return self->proc.drawSmooth; };
+            k.set = [self] (float x) { self->proc.drawSmooth = jlimit (0.0f, 1.0f, x); self->proc.rebuildPath(); };
+            k.value = [self] { return String (roundToInt (self->proc.drawSmooth * 100)) + " %"; };
+            k.reset = [self] { self->proc.drawSmooth = 0.3f; self->proc.rebuildPath(); };
+            v.push_back (k);
+        }
+    }
+    return v;
+}
+
+void XYPadEditor::drawIcon (Graphics& g, int icon, R a, Colour c) const
+{
+    g.setColour (c);
+    if (icon == 1)
+    {
+        const auto m = a.getCentre();
+        Path arc; arc.addCentredArc (m.x, m.y + 1, 6.5f, 6.5f, 0, 0.65f, MathConstants<float>::twoPi - 0.65f, true);
+        g.strokePath (arc, PathStrokeType (1.8f, PathStrokeType::curved, PathStrokeType::rounded));
+        g.drawLine (m.x, m.y - 7, m.x, m.y, 1.8f);
+        return;
+    }
+    Path p;
+    if (icon >= 200)
+    {
+        const int s = icon - 200;
+        const auto b = a.reduced (a.getHeight() * 0.16f).withSizeKeepingCentre (jmin (a.getWidth(), a.getHeight()) * 0.68f, a.getHeight() * 0.68f);
+        if (s == motion::drawShape && ! proc.hasPath())
+        {   // a pencil
+            g.drawLine (b.getX() + 3, b.getBottom() - 3, b.getRight() - 3, b.getY() + 3, 3.0f);
+            g.fillEllipse (R (4, 4).withCentre ({ b.getX() + 2, b.getBottom() - 2 }));
+            return;
+        }
+        for (int i = 0; i <= 160; ++i)
+        {
+            const auto q = motion::shapePoint (s, i / 160.0, &proc.path());
+            const P pt (b.getCentreX() + (float) q.x * b.getWidth() * 0.5f, b.getCentreY() - (float) q.y * b.getHeight() * 0.5f);
+            if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+            if (i == 160) g.fillEllipse (R (4.5f, 4.5f).withCentre (pt));          // where it ends: tells Spiral in from Spiral out
+        }
+        g.strokePath (p, PathStrokeType (1.5f, PathStrokeType::curved, PathStrokeType::rounded));
+        return;
+    }
+    const auto b = a.reduced (a.getWidth() * 0.18f, a.getHeight() * 0.28f);
+    for (int i = 0; i <= 64; ++i)
+    {
+        const double ph = i / 64.0 * 2.0 - 0.001;
+        const auto y = motion::lfoValue (icon - 100, ph, 7);
+        const P pt (b.getX() + b.getWidth() * (float) i / 64.0f, b.getCentreY() - (float) y * b.getHeight() * 0.5f);
+        if (i == 0) p.startNewSubPath (pt); else p.lineTo (pt);
+    }
+    g.strokePath (p, PathStrokeType (1.4f, PathStrokeType::mitered, PathStrokeType::rounded));
+}
+
+void XYPadEditor::drawKnob (Graphics& g, const Ctl& c, bool over) const
+{
+    const auto a = c.area;
+    const float r = jmin (a.getWidth() * 0.5f - 6, (a.getHeight() - 34) * 0.5f);
+    const P m (a.getCentreX(), a.getY() + 17 + r);
+    const float a0 = -2.36f, a1 = 2.36f, v = jlimit (0.0f, 1.0f, c.get()), an = a0 + v * (a1 - a0);
+    g.setColour (T.label); g.setFont (ui::font (12.0f)); g.drawText (c.text, a.withHeight (15), Justification::centred, false);
+    g.setColour (T.text); g.setFont (ui::font (12.0f, over)); g.drawFittedText (c.value(), a.withTop (a.getBottom() - 16).toNearestInt(), Justification::centred, 1, 0.8f);
+    const PathStrokeType st (T.knobStyle == 4 ? 3.5f : 3.0f, PathStrokeType::curved, PathStrokeType::rounded);
+    Path back, on;
+    const float from = c.bipolar ? 0.0f : a0;
+    back.addCentredArc (m.x, m.y, r, r, 0, a0, a1, true);
+    on.addCentredArc (m.x, m.y, r, r, 0, jmin (from, an), jmax (from, an), true);
+    g.setColour (T.track.withAlpha (0.6f)); g.strokePath (back, st);
+    g.setColour (T.accent); g.strokePath (on, st);
+    if (T.knobStyle == 4)
+    {
+        const auto h = m.getPointOnCircumference (r, an);
+        const float hr = over ? 6.0f : 5.0f;
+        g.setColour (T.panel); g.fillEllipse (R (hr * 2 + 4, hr * 2 + 4).withCentre (h));
+        g.setColour (T.accent); g.fillEllipse (R (hr * 2, hr * 2).withCentre (h));
+        return;
+    }
+    const float ri = r - 5;
+    g.setGradientFill ({ T.knobTop, m.x, m.y - ri, T.knobBottom, m.x, m.y + ri, false }); g.fillEllipse (R (ri * 2, ri * 2).withCentre (m));
+    g.setColour (T.knobFace); g.fillEllipse (R (ri * 1.56f, ri * 1.56f).withCentre (m));
+    g.setColour (T.knobPointer); g.drawLine ({ m.getPointOnCircumference (ri * 0.3f, an), m.getPointOnCircumference (ri * 0.92f, an) }, 2.2f);
+}
+
+void XYPadEditor::drawMotion (Graphics& g) const
+{
+    const auto mp = motionPanel();
+    g.setColour (T.panel); g.fillRoundedRectangle (mp, 7.0f);
+    g.setColour (T.label); g.setFont (ui::font (12.5f));
+    g.drawText ("Motion", R (mp.getX() + 10, mp.getY() + 6, 140, 18), Justification::centredLeft, false);
+    const int m = proc.mode();
+    if (m != motion::hand) g.drawText ("Restart", R (mp.getX() + 10, mp.getY() + 90, 140, 18), Justification::centredLeft, false);
+    const float rx = mp.getX() + 176;
+    if (m == motion::hand)
+    {
+        g.setColour (T.label); g.setFont (ui::font (13.0f));
+        g.drawFittedText ("You move the dot with the mouse.\nPick LFO, Bounce or Shape to make it move by itself:\nthe knobs on your plugins follow, and you can still grab it.",
+                          R (rx, mp.getY() + 10, mp.getRight() - rx - 10, mp.getHeight() - 20).toNearestInt(), Justification::centredLeft, 4);
+    }
+    if (m == motion::lfo)
+    {
+        const float sw = (mp.getRight() - 10 - rx - 10) / 2;
+        for (int i = 0; i < 2; ++i)
+        {
+            const R s (rx + (float) i * (sw + 10), mp.getY() + 8, sw, mp.getHeight() - 16);
+            g.setColour (T.inset); g.fillRoundedRectangle (s, 6.0f);
+            const bool on = proc.value (i == 0 ? "l1On" : "l2On") > 0.5f;
+            g.setColour (on ? T.accent : T.label); g.setFont (ui::font (13.5f, true));
+            g.drawText ("LFO " + String (i + 1), R (s.getX() + 30, s.getY() + 4, 60, 22), Justification::centredLeft, false);
+        }
+    }
+
+    const auto ctls = motionCtls();
+    // joined buttons: one rounded outline per group
+    std::map<int, R> groups;
+    for (auto& c : ctls) if (c.group != 0) groups[c.group] = groups.count (c.group) ? groups[c.group].getUnion (c.area) : c.area;
+    for (int i = 0; i < (int) ctls.size(); ++i)
+    {
+        const auto& c = ctls[(size_t) i];
+        const bool over = (hover.kind == MCtl && hover.index == i) || (active.kind == MCtl && active.index == i);
+        if (c.knob) { drawKnob (g, c, over); continue; }
+        const auto fill = ui::fill();
+        if (c.group != 0)
+        {
+            const auto gr = groups[c.group];
+            Path clip; clip.addRoundedRectangle (gr, jmin (ui::round(), gr.getHeight() * 0.5f));
+            g.saveState(); g.reduceClipRegion (clip);
+            g.setColour (c.on ? fill : ui::button (over)); g.fillRect (c.area);
+            g.restoreState();
+        }
+        else if (c.icon == 1)
+        {
+            drawIcon (g, 1, c.area, c.on ? T.accent : T.label.withAlpha (over ? 1.0f : 0.6f));
+            continue;
+        }
+        else
+        {
+            g.setColour (c.on ? (over ? fill.brighter (0.1f) : fill) : ui::button (over));
+            g.fillRoundedRectangle (c.area, jmin (ui::round(), c.area.getHeight() * 0.5f));
+        }
+        const auto tc = c.on ? ith::onColour (fill) : T.text;
+        if (c.icon >= 100) drawIcon (g, c.icon, c.area, tc);
+        else { g.setColour (tc); g.setFont (ui::font (12.5f, c.on)); g.drawFittedText (c.text, c.area.toNearestInt(), Justification::centred, 1, 0.8f); }
+    }
+}
+
+std::vector<XYPadEditor::P> XYPadEditor::preview() const
+{
+    using namespace motion;
+    std::vector<P> pts;
+    const int m = proc.mode();
+    const Pt c { proc.axis (0)->getValue(), proc.axis (1)->getValue() };
+    if (m == shape)
+    {
+        const int s = (int) proc.value ("sShape");
+        if (s == drawShape && ! proc.hasPath()) return pts;
+        const double half = proc.value ("sSize") * 0.5;
+        for (int i = 0; i <= 240; ++i) { const auto o = shapePoint (s, i / 240.0, &proc.path()); pts.push_back ({ (float) (c.x + o.x * half), (float) (c.y + o.y * half) }); }
+    }
+    else if (m == lfo)
+    {
+        const double bpm = proc.bpmNow.load();
+        double per[2] { 0, 0 }, longest = 0, shortest = 1e9;
+        for (int i = 0; i < 2; ++i)
+        {
+            const String id = "l" + String (i + 1);
+            if (proc.value ((id + "On").toRawUTF8()) < 0.5f) continue;
+            per[i] = proc.value ((id + "Sync").toRawUTF8()) > 0.5f ? divisionBeats[(int) proc.value ((id + "Div").toRawUTF8())] * 60.0 / bpm : 1.0 / proc.value ((id + "Rate").toRawUTF8());
+            longest = jmax (longest, per[i]); shortest = jmin (shortest, per[i]);
+        }
+        if (longest <= 0) return pts;
+        const double span = jmin (longest * 2.0, shortest * 64.0);
+        for (int k = 0; k <= 600; ++k)
+        {
+            Pt p = c;
+            const double t = span * k / 600.0;
+            for (int i = 0; i < 2; ++i)
+            {
+                if (per[i] <= 0) continue;
+                const String id = "l" + String (i + 1);
+                const double d = lfoValue ((int) proc.value ((id + "Shape").toRawUTF8()), t / per[i] + proc.value ((id + "Phase").toRawUTF8()) / 360.0, (uint32_t) (i + 1))
+                               * proc.value ((id + "Depth").toRawUTF8()) * 0.5;
+                const int tg = (int) proc.value ((id + "Target").toRawUTF8());
+                if (tg != 1) p.x += d;
+                if (tg != 0) p.y += d;
+            }
+            pts.push_back ({ (float) jlimit (0.0, 1.0, p.x), (float) jlimit (0.0, 1.0, p.y) });
+        }
+    }
+    else if (m == bounce)
+    {
+        Ball b; b.throwFrom (c, proc.value ("bAngle"));
+        pts.push_back ({ (float) c.x, (float) c.y });
+        for (int k = 0; k < 300; ++k) { b.advance (1.0 / 50.0, proc.value ("bGravity"), proc.value ("bBounce"), proc.value ("bAccel")); pts.push_back ({ (float) b.p.x, (float) b.p.y }); }
+    }
+    return pts;
+}
+
+void XYPadEditor::finishDrawing()
+{
+    std::vector<P> pts;
+    for (auto& q : stroke) if (pts.empty() || q.getDistanceFrom (pts.back()) > 1e-4f) pts.push_back (q);
+    stroke.clear();
+    drawing = false;
+    if (pts.size() < 2) { say ("Too short: draw a longer path"); return; }
+    // keep it where it was drawn: the centre goes in the middle of the path, Size matches its width
+    float x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+    for (auto& q : pts) { x0 = jmin (x0, q.x); x1 = jmax (x1, q.x); y0 = jmin (y0, q.y); y1 = jmax (y1, q.y); }
+    const P c ((x0 + x1) / 2, (y0 + y1) / 2);
+    const float half = jmax (0.025f, jmax (x1 - x0, y1 - y0) / 2);
+    std::vector<motion::Pt> raw;
+    for (auto& q : pts) raw.push_back ({ (q.x - c.x) / half, (q.y - c.y) / half });
+    proc.setDrawn (std::move (raw));
+    setParam ("x", c.x); setParam ("y", c.y);
+    auto* sz = proc.apvts.getParameter ("sSize");
+    sz->beginChangeGesture(); sz->setValueNotifyingHost (sz->convertTo0to1 (jlimit (0.05f, 1.0f, half * 2))); sz->endChangeGesture();
+    say ("Path saved. Change the speed with Rate, and round it off with Smooth.");
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "ReaperBridge.h"
+#include "Motion.h"
 
 // XY Pad: two automatable parameters (X and Y) that drive up to four parameters each,
 // on any plugin of the same REAPER track. The links themselves are REAPER parameter links.
@@ -41,6 +42,21 @@ public:
     bool isOn() const { return apvts.getRawParameterValue ("on")->load() > 0.5f; }
     std::atomic<float> live[2] { 0.5f, 0.5f };               // after the glide
     std::atomic<bool> playing { false };
+    std::atomic<float> bpmNow { 120.0f };
+
+    // ---- motion
+    int mode() const { return (int) apvts.getRawParameterValue ("mode")->load(); }
+    float value (const char* id) const { return apvts.getRawParameterValue (id)->load(); }
+    std::atomic<bool> held { false }, rethrow { true };     // the dot is in the hand; throw the ball again
+
+    // a drawn path: kept as drawn (centred, -1..1) and as the even, smoothed path the ball follows
+    std::vector<motion::Pt> drawnRaw;
+    int drawStyle = 0;                                       // 0 freehand, 1 straight lines
+    float drawSmooth = 0.3f;
+    void setDrawn (std::vector<motion::Pt> raw) { drawnRaw = std::move (raw); rebuildPath(); }
+    void rebuildPath();
+    const motion::Path& path() const { return paths[(size_t) pathIndex.load()]; }
+    bool hasPath() const { return drawnRaw.size() >= 2; }
 
     // ---- links (message thread)
     struct Link { bool valid = false; juce::String guid, fxName, name; int fx = -1, param = -1; double start = 0, end = 1; };
@@ -78,6 +94,17 @@ private:
     float sent[2] { -1.0f, -1.0f };
     double sr = 48000.0;
     std::atomic<bool> snap { true }, resend { true };
+
+    // motion state (audio thread)
+    std::array<motion::Path, 2> paths {};
+    std::atomic<int> pathIndex { 0 };
+    motion::Ball ball;
+    int64_t ballSamples = 0; double ballBase = 0, ballRate = -1;      // time since the throw, counted in samples
+    double freeBeats = 0, freeSecs = 0, noteBeats = 0, noteSecs = 0;
+    bool wasPlaying = false;
+    int lastMode = -1;
+    float lastThrow[4] { -1, -1, -1, -1 };
+    motion::Pt motionTarget (int n, bool playStarted, bool noteOn, double ppq, bool hasPpq);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (XYPadProcessor)
 };

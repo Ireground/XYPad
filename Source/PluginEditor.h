@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include <deque>
+#include <map>
 #include "PluginProcessor.h"
 #include "ThemePanel.h"
 
@@ -24,7 +25,7 @@ private:
     using R = juce::Rectangle<float>;
     using P = juce::Point<float>;
     // Everything clickable. index = axis, link or pad size, depending on the kind.
-    enum Kind { None, Pad, Power, ScaleBtn, ThemeBtn, Size, Glide, Spring, Centre, Assign, Row, RangeStart, RangeEnd, RangeBody, Flip, Remove };
+    enum Kind { None, MCtl, Pad, Power, ScaleBtn, ThemeBtn, Size, Glide, Spring, Centre, Assign, Row, RangeStart, RangeEnd, RangeBody, Flip, Remove };
     struct Hit { Kind kind = None; int index = 0; bool edge = false; bool operator== (const Hit& o) const { return kind == o.kind && index == o.index && edge == o.edge; } };
 
     void timerCallback() override;
@@ -42,7 +43,7 @@ private:
     // ---- layout (unscaled); it follows the pad size
     float ps() const { return (float) xy::padPixels[proc.padSize.load()]; }
     float W() const { return ps() + 372.0f; }
-    float H() const { return ps() + 206.0f; }
+    float H() const { return ps() + 364.0f; }
     float uiScale() const { return (float) getWidth() / W(); }
     P pos (const juce::MouseEvent& e) const { return e.position / uiScale(); }
     R pad() const { return { 44, 56, ps(), ps() }; }
@@ -65,6 +66,32 @@ private:
     P dotAt (float x, float y) const { const auto r = pad().reduced (9); return { r.getX() + x * r.getWidth(), r.getBottom() - y * r.getHeight() }; }
 
     void button (juce::Graphics&, R, const juce::String&, bool on, bool over, float alpha = 1.0f) const;
+
+    // ---- the Motion panel: rebuilt for the chosen mode each time it's needed
+    struct Ctl
+    {
+        bool knob = false;
+        R area;
+        juce::String text, tip;
+        bool on = false, bipolar = false;
+        int group = 0, icon = 0;                      // icon: 1 power, 100+n LFO shape, 200+n pad shape
+        std::function<void()> click;
+        std::function<float()> get;                   // knobs: 0..1
+        std::function<void (float)> set;
+        std::function<juce::String()> value;
+        std::function<void()> reset;
+    };
+    R motionPanel() const { return { 10, ps() + 178, W() - 20, 150 }; }
+    std::vector<Ctl> motionCtls() const;
+    void drawMotion (juce::Graphics&) const;
+    void drawKnob (juce::Graphics&, const Ctl&, bool over) const;
+    void drawIcon (juce::Graphics&, int icon, R, juce::Colour) const;
+    std::vector<P> preview() const;                   // where the dot will go, in pad units
+    Ctl paramKnob (R, const juce::String& label, const juce::String& id, const juce::String& tip, bool bipolar = false) const;
+    Ctl paramButton (R, const juce::String& text, const juce::String& id, float valueWhenOn, const juce::String& tip, int group = 0) const;
+    P padPoint (P screen) const { const auto r = pad().reduced (9); return { juce::jlimit (0.0f, 1.0f, (screen.x - r.getX()) / r.getWidth()), juce::jlimit (0.0f, 1.0f, (r.getBottom() - screen.y) / r.getHeight()) }; }
+    void finishDrawing();
+    bool drawingOn() const { return drawing && proc.mode() == motion::shape && (int) proc.value ("sShape") == motion::drawShape; }
     void drawPad (juce::Graphics&) const;
     void drawGlide (juce::Graphics&) const;
     void drawRange (juce::Graphics&, int link, bool edge) const;
@@ -86,6 +113,12 @@ private:
     juce::String message;
     int messageTicks = 0, ticks = 0, fxCount = -1;
     juce::uint32 lastFull = 0;
+    int knobIndex = -1; float knobValue = 0;
+    bool padGesture = false;
+    bool drawing = false;
+    std::vector<P> stroke;                            // pad units, while drawing
+    P lineHover { -1, -1 };
+    std::deque<std::pair<double, P>> flick;           // recent hand moves, for throwing the ball
     float shown[4] { -1, -1, -1, -1 };
     bool sizeReady = false;
 

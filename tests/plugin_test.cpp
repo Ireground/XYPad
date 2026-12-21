@@ -46,6 +46,21 @@ struct FakeHost : Steinberg::FUnknown
     virtual void* PLUGIN_API reaperExtended (Steinberg::uint32, void*, void*, void*) { return nullptr; }
 };
 
+struct Head : AudioPlayHead
+{
+    double bpm = 120, ppq = 0; bool play = false;
+    Optional<PositionInfo> getPosition() const override { PositionInfo p; p.setBpm (bpm); p.setPpqPosition (ppq); p.setIsPlaying (play); return p; }
+};
+static void setv (XYPadProcessor& p, const char* id, float v) { auto* q = p.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); }
+static void playTo (XYPadProcessor& p, Head& h, double toPpq, int block)
+{
+    while (h.ppq < toPpq - 1e-9)
+    {
+        const int n = (int) jmin ((double) block, std::ceil ((toPpq - h.ppq) * 60.0 / h.bpm * 48000.0));
+        AudioBuffer<float> a (2, n); a.clear(); MidiBuffer m; p.processBlock (a, m);
+        h.ppq += n / 48000.0 * h.bpm / 60.0;
+    }
+}
 static void set (XYPadProcessor& p, const char* id, float v) { p.apvts.getParameter (id)->setValueNotifyingHost (v); }
 static void run (XYPadProcessor& p, int blocks = 1) { for (int i = 0; i < blocks; ++i) { AudioBuffer<float> a (2, 480); a.clear(); a.setSample (0, 5, 0.7f); MidiBuffer m; m.addEvent (MidiMessage::noteOn (1, 60, (uint8) 90), 3); p.processBlock (a, m); CHECK (a.getSample (0, 5) == 0.7f && m.getNumEvents() == 1); } }
 static bool near (double a, double b, double e = 1e-3) { return std::abs (a - b) < e; }
@@ -76,6 +91,38 @@ struct EditorTest
         // resize, close, reopen
         e.applySize (1.5f); CHECK (near (p.uiScale, 1.5, 0.01));
         e.applySize (1.0f);
+    }
+    static void motionTests (XYPadEditor& e, XYPadProcessor& p)
+    {
+        // flick throws the ball up and to the right
+        setv (p, "mode", 2); setv (p, "bSync", 0);
+        const auto r = e.pad();
+        drag (e, r.getCentre(), r.getCentre() + Point<float> (60, -60));
+        CHECK (std::abs (p.value ("bAngle") - 45) < 3); CHECK (! p.held);
+        // the motion panel: click LFO, then a shape thumbnail
+        auto ctls = e.motionCtls();
+        e.mouseDown (ev (e, ctls[1].area.getCentre())); e.mouseUp (ev (e, ctls[1].area.getCentre())); CHECK (p.mode() == 1);
+        setv (p, "mode", 3); ctls = e.motionCtls();
+        int drawBtn = -1, knob = -1;
+        for (int i = 0; i < (int) ctls.size(); ++i) { if (ctls[(size_t) i].icon == 207) drawBtn = i; if (ctls[(size_t) i].knob && ctls[(size_t) i].text == "Size") knob = i; }
+        CHECK (drawBtn >= 0 && knob >= 0);
+        const float before = p.value ("sSize");
+        drag (e, ctls[(size_t) knob].area.getCentre(), ctls[(size_t) knob].area.getCentre() + Point<float> (0, -30)); CHECK (p.value ("sSize") > before + 0.1f);
+        // draw freehand: pick Draw, draw a circle around the top right
+        e.mouseDown (ev (e, ctls[(size_t) drawBtn].area.getCentre())); e.mouseUp (ev (e, ctls[(size_t) drawBtn].area.getCentre()));
+        CHECK ((int) p.value ("sShape") == 7 && e.drawingOn());
+        const auto in = r.reduced (9);
+        auto at = [&] (float x, float y) { return Point<float> (in.getX() + x * in.getWidth(), in.getBottom() - y * in.getHeight()); };
+        e.mouseDown (ev (e, at (0.9f, 0.7f)));
+        for (int i = 1; i <= 60; ++i) { const float a = MathConstants<float>::twoPi * i / 60; e.mouseDrag (ev (e, at (0.7f + 0.2f * std::cos (a), 0.7f + 0.2f * std::sin (a)))); }
+        e.mouseUp (ev (e, at (0.9f, 0.7f)));
+        CHECK (p.hasPath() && ! e.drawing); CHECK (std::abs (p.value ("x") - 0.7f) < 0.02f && std::abs (p.value ("sSize") - 0.4f) < 0.03f);
+        // straight lines: three clicks and a double-click make a triangle
+        p.drawStyle = 1; e.drawing = true;
+        for (auto q : { at (0.1f, 0.1f), at (0.5f, 0.9f), at (0.9f, 0.1f) }) { e.mouseDown (ev (e, q)); e.mouseUp (ev (e, q)); }
+        e.mouseDown (ev (e, at (0.9f, 0.1f))); e.mouseDoubleClick (ev (e, at (0.9f, 0.1f)));
+        CHECK (p.hasPath() && p.drawnRaw.size() == 3 && ! e.drawing);
+        CHECK (std::abs (p.value ("x") - 0.5f) < 0.01f && std::abs (p.value ("y") - 0.5f) < 0.01f);
     }
     static void assignAndRange (XYPadEditor& e, XYPadProcessor& p)
     {
@@ -125,6 +172,38 @@ int main (int argc, char** argv)
         std::unique_ptr<AudioProcessorEditor> e (p->createEditor()); auto& ed = dynamic_cast<XYPadEditor&> (*e);
         EditorTest::tests (ed, *p); p->padSize = 1; ed.setSize (752, 586);
         EditorTest::assignAndRange (ed, *p);
+        EditorTest::motionTests (ed, *p); setv (*p, "mode", 0);
+    }
+    {   // ---- motion engine
+        XYPadProcessor m; Head h; m.setPlayHead (&h); m.setRateAndBufferSizeDetails (48000, 480); m.prepareToPlay (48000, 480);
+        set (m, "glide", 0); setv (m, "mode", 1); h.play = true;
+        double worst = 0;
+        for (int k = 1; k <= 40; ++k) { playTo (m, h, k * 0.1, 480); worst = jmax (worst, std::abs (std::hypot (m.live[0] - 0.5, m.live[1] - 0.5) - 0.3)); }
+        CHECK (worst < 0.01);                                                     // the two default LFOs draw a circle
+        // song-locked: the same place in the song gives the same position, whatever the block size
+        setv (m, "mode", 3);
+        for (int sh = 0; sh < 7; ++sh)
+        {
+            setv (m, "sShape", (float) sh);
+            XYPadProcessor m2; Head h2; m2.setPlayHead (&h2); m2.prepareToPlay (48000, 128); set (m2, "glide", 0); setv (m2, "mode", 3); setv (m2, "sShape", (float) sh); h2.play = true;
+            h.ppq = 0; playTo (m, h, 5.37, 480); playTo (m2, h2, 5.37, 97);
+            CHECK (std::abs (m.live[0] - m2.live[0]) < 0.004 && std::abs (m.live[1] - m2.live[1]) < 0.004);
+        }
+        // the ball: stays on the pad, and the same throw gives the same path
+        setv (m, "mode", 2); setv (m, "bAccel", 0.8f);
+        XYPadProcessor m3; Head h3; m3.setPlayHead (&h3); m3.prepareToPlay (48000, 64); set (m3, "glide", 0); setv (m3, "mode", 2); setv (m3, "bAccel", 0.8f);
+        h.play = false; h3.play = false; run (m); { AudioBuffer<float> a (2, 64); MidiBuffer mb; m3.processBlock (a, mb); }
+        h.play = true; h3.play = true; h.ppq = 0; h3.ppq = 0;
+        bool inside = true;
+        for (int k = 1; k <= 64; ++k) { playTo (m, h, k * 0.25, 480); playTo (m3, h3, k * 0.25, 64); inside = inside && m.live[0] >= 0 && m.live[0] <= 1 && m.live[1] >= 0 && m.live[1] <= 1; }
+        CHECK (inside); CHECK (std::abs (m.live[0] - m3.live[0]) < 0.02 && std::abs (m.live[1] - m3.live[1]) < 0.02);
+        // gravity down with soft bounces: it ends up resting on the floor
+        setv (m, "bAccel", 0); setv (m, "bGravity", 1); setv (m, "bBounce", 0.5f); m.rethrow = true; playTo (m, h, h.ppq + 40, 480); CHECK (m.live[1] < 0.01f);
+        // held: the dot stays in the hand
+        m.held = true; set (m, "x", 0.2f); set (m, "y", 0.8f); run (m, 2); CHECK (near (m.live[0], 0.2) && near (m.live[1], 0.8)); m.held = false;
+        // a drawn path survives saving
+        m.setDrawn ({ { -1, -1 }, { 1, -1 }, { 0, 1 } }); MemoryBlock mb; m.getStateInformation (mb); XYPadProcessor c2; c2.setStateInformation (mb.getData(), (int) mb.getSize());
+        CHECK (c2.drawnRaw.size() == 3 && std::abs (c2.path()[255].y - 1) < 1e-6);
     }
     String msg; ReaperBridge::Touched t { &trackDummy, 0, 3 };
     CHECK (q->assign (1, t, msg) && q->countLinks (1) == 1); p->refreshLinks (true); CHECK (p->countLinks (0) == 2 && p->countLinks (1) == 1);    // pads don't mix up links
@@ -138,6 +217,8 @@ int main (int argc, char** argv)
     // plugin order changes
     set (*p, "x", 0.62f); set (*p, "y", 0.7f); run (*p, 5);
     shot (*p, "Simple", 0, dir.getChildFile ("small.png")); shot (*p, "Simple", 1, dir.getChildFile ("medium.png")); shot (*p, "Simple", 2, dir.getChildFile ("large.png"));
+    for (int m = 1; m <= 3; ++m) { setv (*p, "mode", (float) m); if (m == 3) setv (*p, "sShape", 4); shot (*p, "Simple", 1, dir.getChildFile ("mode" + String (m) + ".png")); }
+    setv (*p, "sShape", 7); shot (*p, "Simple", 0, dir.getChildFile ("draw_small.png")); setv (*p, "mode", 2); shot (*p, "Simple", 0, dir.getChildFile ("bounce_small.png")); setv (*p, "mode", 0);
     shot (*p, "Graphite", 1, dir.getChildFile ("graphite.png")); shot (*p, "Silver", 1, dir.getChildFile ("silver.png")); shot (c, "Simple", 1, dir.getChildFile ("empty.png"), true);
     printf (fails ? "%d FAILED\n" : "all ok\n", fails); return fails;
 }
