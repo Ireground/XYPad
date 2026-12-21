@@ -10,7 +10,7 @@ AudioProcessorValueTreeState::ParameterLayout XYPadProcessor::layout (const Stri
     // The links MUST stay first and in this order: REAPER stores links by parameter number.
     for (int i = 0; i < xy::numLinks; ++i)
     {
-        auto at = AudioParameterFloatAttributes().withAutomatable (true);
+        auto at = AudioParameterFloatAttributes().withAutomatable (false);      // messengers for the links: never recorded as envelopes
         // Link 1 answers with this copy's own token. Another copy on the same track answers with another one.
         if (i == 0) at = at.withStringFromValueFunction ([token] (float, int) { return token; });
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { "link" + String (i + 1), 1 }, "Link " + String (i + 1) + " (internal)",
@@ -46,7 +46,7 @@ AudioProcessorValueTreeState::ParameterLayout XYPadProcessor::layout (const Stri
         l.add (std::make_unique<AudioParameterBool>   (ParameterID { id + "Sync", 1 }, nm + "Sync", true));
         l.add (std::make_unique<AudioParameterFloat>  (ParameterID { id + "Rate", 1 }, nm + "Rate", rate, 0.5f, hz));
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { id + "Div", 1 }, nm + "Division", divs, 3));
-        l.add (std::make_unique<AudioParameterFloat>  (ParameterID { id + "Depth", 1 }, nm + "Depth", NormalisableRange<float> (0, 1), 0.6f, pct100));
+        l.add (std::make_unique<AudioParameterFloat>  (ParameterID { id + "Depth", 1 }, nm + "Depth", NormalisableRange<float> (0, 1), 1.0f, pct100));
         l.add (std::make_unique<AudioParameterFloat>  (ParameterID { id + "Phase", 1 }, nm + "Phase", NormalisableRange<float> (0, 360, 1), i == 2 ? 90.0f : 0.0f, deg));
     }
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "bSync", 1 }, "Ball Sync", true));
@@ -65,6 +65,11 @@ AudioProcessorValueTreeState::ParameterLayout XYPadProcessor::layout (const Stri
     l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "sRate", 1 }, "Shape Rate", rate, 0.25f, hz));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "sDiv", 1 }, "Shape Division", divs, 1));
     l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "sSize", 1 }, "Shape Size", NormalisableRange<float> (0.05f, 1), 0.7f, pct100));
+    // 1.2: the X and Y macros' ends
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "xMin", 1 }, "X Macro Start", NormalisableRange<float> (0, 1), 0.0f, pct100));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "xMax", 1 }, "X Macro End", NormalisableRange<float> (0, 1), 1.0f, pct100));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "yMin", 1 }, "Y Macro Start", NormalisableRange<float> (0, 1), 0.0f, pct100));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "yMax", 1 }, "Y Macro End", NormalisableRange<float> (0, 1), 1.0f, pct100));
     return l;
 }
 
@@ -122,7 +127,7 @@ motion::Pt XYPadProcessor::motionTarget (int n, bool playStarted, bool noteOn, d
 
     if (m == lfo)
     {
-        Pt p = centre;
+        Pt p { 0.5, 0.5 };                       // 100 % depth sweeps the whole macro, from end to end
         for (int i = 0; i < 2; ++i)
         {
             const String id = "l" + String (i + 1);
@@ -180,9 +185,10 @@ void XYPadProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi)
         if (isOn()) v += (target - v) * k;
         if (isOn() && std::abs (target - v) < 2.0e-4f) v = target;
         live[a] = v;
-        if (! again && std::abs (v - sent[a]) < 1.0e-5f) continue;
-        sent[a] = v;
-        for (int i = 0; i < xy::perAxis; ++i) outs[(size_t) (a * xy::perAxis + i)]->setValueNotifyingHost (v);
+        const float mv = (float) jlimit (0.0, 1.0, macroOf (a, v));
+        if (! again && std::abs (mv - sent[a]) < 1.0e-5f) continue;
+        sent[a] = mv;
+        for (int i = 0; i < xy::perAxis; ++i) outs[(size_t) (a * xy::perAxis + i)]->setValueNotifyingHost (mv);
     }
 }
 
@@ -281,17 +287,18 @@ bool XYPadProcessor::assign (int a, const ReaperBridge::Touched& t, String& mess
     if (countLinks (a) == 0)
     {
         auto* p = axis (a);
-        p->beginChangeGesture(); p->setValueNotifyingHost ((float) now); p->endChangeGesture();
-        live[a] = (float) now;
+        const auto pad = (float) padFor (a, now);
+        p->beginChangeGesture(); p->setValueNotifyingHost (pad); p->endChangeGesture();
+        live[a] = pad;
     }
     else
     {
-        const double d = live[a].load();
+        const double d = macroValue (a);
         if (now <= d) end = d > 0 ? now / d : 1.0;
         else start = (now - d) / (1.0 - d);
     }
     if (old >= 0) { links[(size_t) old] = {}; }
-    outs[(size_t) s]->setValueNotifyingHost (live[a].load());
+    outs[(size_t) s]->setValueNotifyingHost ((float) macroValue (a));
     resend = true;                                          // the audio side must not think it already sent this
 
     const String k = "param." + String (t.param) + ".";
@@ -324,7 +331,7 @@ void XYPadProcessor::removeLink (int s)
     links[(size_t) s] = {};
     auto* track = reaper.getTrack();
     if (! li.valid || track == nullptr) return;
-    const double now = li.start + (li.end - li.start) * live[xy::axisOf (s)].load();       // leave the knob where it is
+    const double now = li.start + (li.end - li.start) * macroValue (xy::axisOf (s));       // leave the knob where it is
     const String k = "param." + String (li.param) + ".";
     reaper.setConfig (track, li.fx, k + "plink.active", "0");
     if (reaper.getConfig (track, li.fx, k + "lfo.active") != "1" && reaper.getConfig (track, li.fx, k + "acs.active") != "1")

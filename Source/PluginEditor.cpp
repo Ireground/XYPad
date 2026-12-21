@@ -74,7 +74,7 @@ int XYPadEditor::shownLink (int a) const
 
 XYPadEditor::P XYPadEditor::handle (int link, double v, bool edge) const
 {
-    const int a = xy::axisOf (link);
+    const int a = edge ? link : xy::axisOf (link);
     const auto b = edge ? edgeBar (a) : rowBar (link);
     if (edge && a == 1) return { b.getCentreX(), b.getBottom() - (float) v * b.getHeight() };
     return { b.getX() + (float) v * b.getWidth(), b.getCentreY() };
@@ -169,12 +169,12 @@ XYPadEditor::Hit XYPadEditor::hitAt (P p) const
 
     auto range = [&] (int s, bool edge) -> Hit
     {
-        const auto& li = proc.links[(size_t) s];
-        const float d0 = p.getDistanceFrom (handle (s, li.start, edge)), d1 = p.getDistanceFrom (handle (s, li.end, edge));
+        const auto r = rangeOf (s, edge);
+        const float d0 = p.getDistanceFrom (handle (s, r.first, edge)), d1 = p.getDistanceFrom (handle (s, r.second, edge));
         if (jmin (d0, d1) < 10.0f) return { d0 < d1 ? RangeStart : RangeEnd, s, edge };
         return { RangeBody, s, edge };
     };
-    for (int a = 0; a < 2; ++a) if (const int s = shownLink (a); s >= 0 && edgeBar (a).expanded (a == 0 ? 8.0f : 5.0f, a == 0 ? 5.0f : 8.0f).contains (p)) return range (s, true);
+    for (int a = 0; a < 2; ++a) if (edgeBar (a).expanded (a == 0 ? 8.0f : 5.0f, a == 0 ? 5.0f : 8.0f).contains (p)) return range (a, true);
     for (int s = 0; s < xy::numLinks; ++s)
         if (proc.links[(size_t) s].valid && row (s).contains (p))
         {
@@ -300,9 +300,12 @@ void XYPadEditor::mouseDown (const MouseEvent& e)
         }
         case Remove:   say (proc.links[(size_t) i].name + " removed"); proc.removeLink (i); active = {}; break;
         case RangeStart: case RangeEnd: case RangeBody:
-            selected[xy::axisOf (i)] = i % xy::perAxis;
-            dragStart = proc.links[(size_t) i].start; dragEnd = proc.links[(size_t) i].end;
+        {
+            if (! active.edge) selected[xy::axisOf (i)] = i % xy::perAxis;
+            const auto r = rangeOf (i, active.edge);
+            dragStart = r.first; dragEnd = r.second;
             break;
+        }
         case None: break;
     }
     repaint();
@@ -340,7 +343,7 @@ void XYPadEditor::mouseDrag (const MouseEvent& e)
     }
     if (active.kind != RangeStart && active.kind != RangeEnd && active.kind != RangeBody) return;
 
-    const int s = active.index, a = xy::axisOf (s);
+    const int s = active.index, a = active.edge ? s : xy::axisOf (s);
     const auto b = active.edge ? edgeBar (a) : rowBar (s);
     double v = active.edge && a == 1 ? -d.y / b.getHeight() : d.x / b.getWidth();
     if (e.mods.isShiftDown()) v *= 0.2;
@@ -348,7 +351,7 @@ void XYPadEditor::mouseDrag (const MouseEvent& e)
     if (active.kind != RangeEnd) dragStart += v;
     if (active.kind != RangeStart) dragEnd += v;
     if (active.kind == RangeBody && (jmin (dragStart, dragEnd) < 0.0 || jmax (dragStart, dragEnd) > 1.0)) { dragStart = before0; dragEnd = before1; }
-    proc.setRange (s, dragStart, dragEnd);
+    setRangeOf (s, active.edge, dragStart, dragEnd);
     repaint();
 }
 
@@ -384,7 +387,7 @@ void XYPadEditor::mouseUp (const MouseEvent& e)
         proc.held = false;
     }
     if (active.kind == Glide) proc.apvts.getParameter ("glide")->endChangeGesture();
-    if ((active.kind == RangeStart || active.kind == RangeEnd || active.kind == RangeBody) && pos (e).getDistanceFrom (dragFrom) > 0.5f)
+    if ((active.kind == RangeStart || active.kind == RangeEnd || active.kind == RangeBody) && ! active.edge && pos (e).getDistanceFrom (dragFrom) > 0.5f)
         proc.reaper.undoPoint ("XY Pad: range of " + proc.links[(size_t) active.index].name);
     active = {};
     hover = hitAt (pos (e));
@@ -398,7 +401,13 @@ void XYPadEditor::mouseDoubleClick (const MouseEvent& e)
     if (h.kind == MCtl) { const auto ctls = motionCtls(); if (ctls[(size_t) h.index].knob) ctls[(size_t) h.index].reset(); repaint(); return; }
     if (h.kind == Pad) { virt = { 0.5f, 0.5f }; sendPad(); }
     if (h.kind == Glide) { glideDrag = proc.apvts.getParameter ("glide")->getDefaultValue(); proc.apvts.getParameter ("glide")->setValueNotifyingHost (glideDrag); }
-    if (h.kind == RangeStart || h.kind == RangeEnd || h.kind == RangeBody)
+    if ((h.kind == RangeStart || h.kind == RangeEnd || h.kind == RangeBody) && h.edge)
+    {
+        const auto r = rangeOf (h.index, true);
+        setRangeOf (h.index, true, r.first > r.second ? 1.0 : 0.0, r.first > r.second ? 0.0 : 1.0);
+        active = {};
+    }
+    else if (h.kind == RangeStart || h.kind == RangeEnd || h.kind == RangeBody)
     {
         const auto li = proc.links[(size_t) h.index];
         const bool flipped = li.start > li.end;
@@ -475,7 +484,7 @@ void XYPadEditor::drawPad (Graphics& g) const
     const bool moving = proc.mode() != motion::hand;
     const auto centre = dotAt (proc.axis (0)->getValue(), proc.axis (1)->getValue()), ghost = dotAt (proc.live[0], proc.live[1]);
     const auto dot = moving ? ghost : centre;
-    if (moving && active.kind != Pad)
+    if (moving && active.kind != Pad && proc.mode() != motion::lfo)
     {   // the centre (or the ball's start point): a small ring you can drag
         g.setColour (T.text.withAlpha (0.7f * al)); g.drawEllipse (R (12, 12).withCentre (centre), 1.5f);
         g.drawLine (centre.x - 9, centre.y, centre.x - 6, centre.y, 1.5f); g.drawLine (centre.x + 6, centre.y, centre.x + 9, centre.y, 1.5f);
@@ -495,14 +504,15 @@ void XYPadEditor::drawPad (Graphics& g) const
     for (int a = 0; a < 2; ++a)
     {
         const int s = shownLink (a);
+        const double macro = moving ? proc.macroValue (a) : proc.macroOf (a, proc.axis (a)->getValue());
         g.setColour (s >= 0 ? T.text : T.label);
         String t = a == 0 ? "X" : "Y";
         if (s >= 0)
         {
             const auto& li = proc.links[(size_t) s];
-            t << "  " << li.name << "  " << proc.format (s, li.start + (li.end - li.start) * (moving ? proc.live[a].load() : proc.axis (a)->getValue()));
+            t << "  " << li.name << "  " << proc.format (s, li.start + (li.end - li.start) * macro);
         }
-        else t << "  " << roundToInt ((moving ? proc.live[a].load() : proc.axis (a)->getValue()) * 100) << " %";
+        else t << "  " << roundToInt (macro * 100) << " %";
         if (a == 0) g.drawText (t, R (p.getX() + 10, p.getBottom() - 24, p.getWidth() - 20, 18), Justification::centredRight, true);
         else        g.drawText (t, R (p.getX() + 10, p.getY() + 6, p.getWidth() - 20, 18), Justification::centredLeft, true);
     }
@@ -510,14 +520,15 @@ void XYPadEditor::drawPad (Graphics& g) const
 
 void XYPadEditor::drawRange (Graphics& g, int s, bool edge) const
 {
-    const auto& li = proc.links[(size_t) s];
-    const int a = xy::axisOf (s);
-    const P h0 = handle (s, li.start, edge), h1 = handle (s, li.end, edge);
+    const auto rg = rangeOf (s, edge);
+    const int a = edge ? s : xy::axisOf (s);
+    const P h0 = handle (s, rg.first, edge), h1 = handle (s, rg.second, edge);
     const bool over = (hover.index == s && hover.edge == edge) || (active.index == s && active.edge == edge);
     g.setColour (T.track.withAlpha (0.6f)); g.drawLine ({ handle (s, 0, edge), handle (s, 1, edge) }, 4.0f);
     g.setColour (T.accent.withAlpha (0.75f)); g.drawLine ({ h0, h1 }, 4.0f);
     // live value
-    const P v = handle (s, li.start + (li.end - li.start) * proc.live[a].load(), edge);
+    const double m = proc.macroValue (a);
+    const P v = handle (s, edge ? m : rg.first + (rg.second - rg.first) * m, edge);
     g.setColour (T.text); g.fillEllipse (R (6, 6).withCentre (v));
     // start handle is hollow, end handle is solid: you can see which way it goes
     for (int i = 0; i < 2; ++i)
@@ -613,6 +624,7 @@ String XYPadEditor::tip() const
         case Pad:
             if (drawingOn()) return proc.drawStyle == 0 ? "Hold the mouse down and draw. Let go to finish." : "Click to add points. Double-click, or click the first point, to finish.";
             if (proc.mode() == motion::bounce) return "Grab the ball and flick it to throw it. Let go slowly: it carries on from there.";
+            if (proc.mode() == motion::lfo) return "Grab the dot to hold it. Let go and the LFOs carry on. Pull in the macro circles on the edges to move over a smaller area.";
             if (proc.mode() != motion::hand) return "Drag to move the centre: the motion carries on around it.";
             return "Shift: fine moves. Ctrl: straight lines. Double-click: centre.";
         case Power:    return "Off freezes everything where it is.";
@@ -623,8 +635,15 @@ String XYPadEditor::tip() const
         case Spring:   return proc.mode() == motion::hand ? "On: the dot jumps back to the centre when you let go." : "Spring back works with Hand only.";
         case Centre:   return "Puts the dot in the middle.";
         case Assign:   return "Click, then turn the knob you want. Up to four per direction.";
-        case Row:      return "Click to show this one on the edge of the pad.";
-        case RangeStart: case RangeEnd: case RangeBody: return "Drag the circles to limit the range, or the line to move it. Double-click: full range.";
+        case Row:      return {};
+        case RangeStart: case RangeEnd: case RangeBody:
+            if (hover.edge)
+            {
+                const auto r = rangeOf (hover.index, true);
+                return String (hover.index == 0 ? "X" : "Y") + " macro: " + String (roundToInt (r.first * 100)) + " % to " + String (roundToInt (r.second * 100))
+                       + " %. The whole pad, and every motion, moves it between these two circles. Double-click: 0 to 100 %.";
+            }
+            return "This knob's own range inside the macro. Drag the circles, or the line to move it. Double-click: full range.";
         case Flip:     return "Turns the direction around.";
         case Remove:   return "Removes it from the pad. The knob stays where it is.";
         case None:     break;
@@ -652,13 +671,7 @@ void XYPadEditor::paint (Graphics& g)
     drawPad (g);
     for (int a = 0; a < 2; ++a)
     {
-        if (const int s = shownLink (a); s >= 0) drawRange (g, s, true);
-        else
-        {
-            const auto b = edgeBar (a);
-            g.setColour (T.track.withAlpha (0.35f));
-            g.fillRoundedRectangle (a == 0 ? b.withSizeKeepingCentre (b.getWidth(), 4) : b.withSizeKeepingCentre (4, b.getHeight()), 2.0f);
-        }
+        drawRange (g, a, true);
         drawGroup (g, a);
     }
     drawGlide (g);
@@ -993,7 +1006,7 @@ std::vector<XYPadEditor::P> XYPadEditor::preview() const
         const double span = jmin (longest * 2.0, shortest * 64.0);
         for (int k = 0; k <= 600; ++k)
         {
-            Pt p = c;
+            Pt p { 0.5, 0.5 };
             const double t = span * k / 600.0;
             for (int i = 0; i < 2; ++i)
             {
@@ -1036,4 +1049,21 @@ void XYPadEditor::finishDrawing()
     auto* sz = proc.apvts.getParameter ("sSize");
     sz->beginChangeGesture(); sz->setValueNotifyingHost (sz->convertTo0to1 (jlimit (0.05f, 1.0f, half * 2))); sz->endChangeGesture();
     say ("Path saved. Change the speed with Rate, and round it off with Smooth.");
+}
+
+std::pair<double, double> XYPadEditor::rangeOf (int index, bool edge) const
+{
+    if (edge) return { proc.value (XYPadProcessor::lowId (index)), proc.value (XYPadProcessor::highId (index)) };
+    const auto& li = proc.links[(size_t) index];
+    return { li.start, li.end };
+}
+
+void XYPadEditor::setRangeOf (int index, bool edge, double start, double end)
+{
+    if (! edge) { proc.setRange (index, start, end); return; }
+    for (auto [id, v] : { std::pair<const char*, double> { XYPadProcessor::lowId (index), start }, { XYPadProcessor::highId (index), end } })
+    {
+        auto* p = proc.apvts.getParameter (id);
+        p->beginChangeGesture(); p->setValueNotifyingHost ((float) jlimit (0.0, 1.0, v)); p->endChangeGesture();
+    }
 }

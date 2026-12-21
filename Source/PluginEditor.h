@@ -62,7 +62,9 @@ private:
     R removeArea (int link) const { const auto r = row (link); return { r.getRight() - 23, r.getY(), 20, r.getHeight() - 17 }; }
     R edgeBar (int a) const { const auto p = pad(); return a == 0 ? R (p.getX() + 9, p.getBottom() + 8, p.getWidth() - 18, 14) : R (18, p.getY() + 9, 14, p.getHeight() - 18); }
     int shownLink (int a) const;                      // the parameter the pad's edge slider shows
-    P handle (int link, double v, bool edge) const;   // where value v sits on a range slider
+    P handle (int link, double v, bool edge) const;   // where value v sits on a range slider (edge: link is the axis, the X or Y macro)
+    std::pair<double, double> rangeOf (int index, bool edge) const;
+    void setRangeOf (int index, bool edge, double start, double end);
     P dotAt (float x, float y) const { const auto r = pad().reduced (9); return { r.getX() + x * r.getWidth(), r.getBottom() - y * r.getHeight() }; }
 
     void button (juce::Graphics&, R, const juce::String&, bool on, bool over, float alpha = 1.0f) const;

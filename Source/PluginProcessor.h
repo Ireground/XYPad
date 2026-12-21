@@ -44,6 +44,13 @@ public:
     std::atomic<bool> playing { false };
     std::atomic<float> bpmNow { 120.0f };
 
+    // X and Y macros: the pad (or the motion) moves each one between its two ends
+    static const char* lowId (int a)  { return a == 0 ? "xMin" : "yMin"; }
+    static const char* highId (int a) { return a == 0 ? "xMax" : "yMax"; }
+    double macroOf (int a, double pad) const { const double lo = value (lowId (a)), hi = value (highId (a)); return lo + pad * (hi - lo); }
+    double macroValue (int a) const { return macroOf (a, live[a].load()); }
+    double padFor (int a, double macro) const { const double lo = value (lowId (a)), hi = value (highId (a)); return std::abs (hi - lo) < 1e-6 ? 0.5 : juce::jlimit (0.0, 1.0, (macro - lo) / (hi - lo)); }
+
     // ---- motion
     int mode() const { return (int) apvts.getRawParameterValue ("mode")->load(); }
     float value (const char* id) const { return apvts.getRawParameterValue (id)->load(); }

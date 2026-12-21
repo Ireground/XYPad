@@ -133,13 +133,19 @@ struct EditorTest
         const double was = gp (nullptr, 0, 2);
         e.learn (0); touchedParam = 2; e.checkLearn(); CHECK (p.countLinks (0) == 2); CHECK (near (gp (nullptr, 0, 2), was));     // no jump
         e.selected[0] = 0;
-        set (p, "glide", 0); set (p, "x", 0); run (p); const auto b = e.edgeBar (0);
-        drag (e, e.handle (0, 0, true), { b.getX() + b.getWidth() * 0.3f, b.getCentreY() }); drag (e, e.handle (0, 1, true), { b.getX() + b.getWidth() * 0.8f, b.getCentreY() });
+        set (p, "glide", 0); set (p, "x", 0); run (p); const auto b = e.rowBar (0);
+        drag (e, e.handle (0, 0, false), { b.getX() + b.getWidth() * 0.3f, b.getCentreY() }); drag (e, e.handle (0, 1, false), { b.getX() + b.getWidth() * 0.8f, b.getCentreY() });
         CHECK (near (p.links[0].start, 0.3, 0.005) && near (p.links[0].end, 0.8, 0.005));
         CHECK (near (gp (nullptr, 0, 0), 0.3, 0.005)); set (p, "x", 1); run (p); CHECK (near (gp (nullptr, 0, 0), 0.8, 0.005));
         e.mouseDown (ev (e, e.flipArea (0).getCentre())); CHECK (near (gp (nullptr, 0, 0), 0.3, 0.005)); e.mouseDown (ev (e, e.flipArea (0).getCentre()));
-        // vertical edge slider
-        const auto v = e.edgeBar (1); drag (e, e.handle (4, 1, true), { v.getCentreX(), v.getY() + v.getHeight() * 0.25f }); CHECK (near (p.links[4].end, 0.75, 0.005));
+        // the X macro on the pad's edge: 20 % to 60 %, so the right edge of the pad is 60 % of the knob's range
+        const auto xb = e.edgeBar (0);
+        drag (e, e.handle (0, 0, true), { xb.getX() + xb.getWidth() * 0.2f, xb.getCentreY() }); drag (e, e.handle (0, 1, true), { xb.getX() + xb.getWidth() * 0.6f, xb.getCentreY() });
+        CHECK (near (p.value ("xMin"), 0.2, 0.005) && near (p.value ("xMax"), 0.6, 0.005)); run (p); CHECK (near (gp (nullptr, 0, 0), 0.3 + 0.5 * 0.6, 0.006));
+        e.mouseDoubleClick (ev (e, e.handle (0, 0, true))); CHECK (near (p.value ("xMin"), 0) && near (p.value ("xMax"), 1));
+        // the Y macro, vertical
+        const auto v = e.edgeBar (1); drag (e, e.handle (1, 1, true), { v.getCentreX(), v.getY() + v.getHeight() * 0.25f }); CHECK (near (p.value ("yMax"), 0.75, 0.005));
+        e.mouseDoubleClick (ev (e, e.handle (1, 0, true)));
     }
 };
 
@@ -162,7 +168,9 @@ int main (int argc, char** argv)
     fxs.push_back ({ "VST3: XYPad (Ireground)", {}, {}, {}, p.get(), { 22 } });
     fxs.push_back ({ "VST3: XYPad (Ireground)", {}, {}, {}, q.get(), { 33 } });
     for (auto* x : { p.get(), q.get() }) { x->getVST3ClientExtensions()->setIHostApplication (&host); x->setRateAndBufferSizeDetails (48000, 480); x->prepareToPlay (48000, 480); run (*x); x->refreshLinks (true); }
-    CHECK (p->ourFx == 1 && q->ourFx == 2);                                   // two pads on one track find themselves
+    CHECK (p->ourFx == 1 && q->ourFx == 2);
+    for (int i = 0; i < 8; ++i) CHECK (! p->getParameters()[i]->isAutomatable());      // the Link messengers stay out of automation
+    CHECK (p->getParameters()[8]->isAutomatable());                                   // two pads on one track find themselves
 
     {   // glide
         set (*p, "glide", p->apvts.getParameter ("glide")->convertTo0to1 (100)); set (*p, "x", 1); run (*p); CHECK (p->live[0] > 0.5f && p->live[0] < 0.9f); run (*p, 10); CHECK (p->live[0] > 0.97f); run (*p, 20); CHECK (p->live[0] == 1.0f);
@@ -176,10 +184,14 @@ int main (int argc, char** argv)
     }
     {   // ---- motion engine
         XYPadProcessor m; Head h; m.setPlayHead (&h); m.setRateAndBufferSizeDetails (48000, 480); m.prepareToPlay (48000, 480);
-        set (m, "glide", 0); setv (m, "mode", 1); h.play = true;
+        set (m, "glide", 0); setv (m, "mode", 1); setv (m, "l1Depth", 0.6f); setv (m, "l2Depth", 0.6f); set (m, "x", 0.05f); h.play = true;
         double worst = 0;
         for (int k = 1; k <= 40; ++k) { playTo (m, h, k * 0.1, 480); worst = jmax (worst, std::abs (std::hypot (m.live[0] - 0.5, m.live[1] - 0.5) - 0.3)); }
-        CHECK (worst < 0.01);                                                     // the two default LFOs draw a circle
+        CHECK (worst < 0.01);                                                     // the two LFOs draw a circle in the middle, wherever the dot was
+        setv (m, "l1Depth", 1); setv (m, "l2Target", 0); setv (m, "l2On", 0); double lo = 1, hi = 0;
+        for (int k = 1; k <= 40; ++k) { playTo (m, h, 4 + k * 0.1, 480); lo = jmin (lo, (double) m.live[0]); hi = jmax (hi, (double) m.live[0]); }
+        CHECK (lo < 0.01 && hi > 0.99);                                           // 100 %: the whole macro, end to end
+        setv (m, "l2On", 1); setv (m, "l2Target", 1); set (m, "x", 0.5f);
         // song-locked: the same place in the song gives the same position, whatever the block size
         setv (m, "mode", 3);
         for (int sh = 0; sh < 7; ++sh)
