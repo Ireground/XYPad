@@ -77,7 +77,7 @@ namespace motion
         return { p[i].x + (p[i + 1].x - p[i].x) * w, p[i].y + (p[i + 1].y - p[i].y) * w };
     }
 
-    inline Pt shapePoint (int s, double t, const Path* drawn)
+    inline Pt rawShapePoint (int s, double t, const Path* drawn)
     {
         const double a = 2 * pi * t;
         switch (s)
@@ -97,6 +97,37 @@ namespace motion
             }
             default: return drawn != nullptr ? pathAt (*drawn, t) : Pt();
         }
+    }
+
+    // the built-in shapes, stretched so they fill -1..1 both ways (Width and Height then mean what they say)
+    inline Pt shapePoint (int s, double t, const Path* drawn)
+    {
+        if (s == drawShape) return rawShapePoint (s, t, drawn);
+        struct Box { double x0, x1, y0, y1; };
+        static const std::array<Box, numShapes> boxes = []
+        {
+            std::array<Box, numShapes> b {};
+            for (int k = 0; k < drawShape; ++k)
+            {
+                Box q { 1e9, -1e9, 1e9, -1e9 };
+                for (int i = 0; i <= 4000; ++i)
+                {
+                    const auto p = rawShapePoint (k, i / 4000.0, nullptr);
+                    q.x0 = std::min (q.x0, p.x); q.x1 = std::max (q.x1, p.x); q.y0 = std::min (q.y0, p.y); q.y1 = std::max (q.y1, p.y);
+                }
+                b[(size_t) k] = q;
+            }
+            return b;
+        }();
+        const auto& q = boxes[(size_t) s];
+        const auto p = rawShapePoint (s, t, drawn);
+        return { (p.x - q.x0) / std::max (1e-9, q.x1 - q.x0) * 2 - 1, (p.y - q.y0) / std::max (1e-9, q.y1 - q.y0) * 2 - 1 };
+    }
+
+    // where a shape of this width and height sits: around the centre, but always fully on the pad
+    inline Pt shapeCentre (Pt c, double w, double h)
+    {
+        return { std::clamp (c.x, w * 0.5, 1 - w * 0.5), std::clamp (c.y, h * 0.5, 1 - h * 0.5) };
     }
 
     // trips: how many trips since the start; bothWays goes there and back again

@@ -482,8 +482,14 @@ void XYPadEditor::drawPad (Graphics& g) const
         g.drawLine ({ dotAt (trail[i - 1].x, trail[i - 1].y), dotAt (trail[i].x, trail[i].y) }, 1.0f + 3.5f * age);
     }
     const bool moving = proc.mode() != motion::hand;
-    const auto centre = dotAt (proc.axis (0)->getValue(), proc.axis (1)->getValue()), ghost = dotAt (proc.live[0], proc.live[1]);
+    auto centre = dotAt (proc.axis (0)->getValue(), proc.axis (1)->getValue());
+    const auto ghost = dotAt (proc.live[0], proc.live[1]);
     const auto dot = moving ? ghost : centre;
+    if (proc.mode() == motion::shape)
+    {
+        const auto sc = motion::shapeCentre ({ proc.axis (0)->getValue(), proc.axis (1)->getValue() }, proc.value ("sSize"), proc.value ("sSizeY"));
+        centre = dotAt ((float) sc.x, (float) sc.y);
+    }
     if (moving && active.kind != Pad && proc.mode() != motion::lfo)
     {   // the centre (or the ball's start point): a small ring you can drag
         g.setColour (T.text.withAlpha (0.7f * al)); g.drawEllipse (R (12, 12).withCentre (centre), 1.5f);
@@ -828,12 +834,13 @@ std::vector<XYPadEditor::Ctl> XYPadEditor::motionCtls() const
                 v.push_back (s);
             }
         }
-        const float kx = rx + 160, kw = jmin (64.0f, (rw - 160) / 3);
+        const float kx = rx + 160, kw = jmin (64.0f, (rw - 160) / 4);
         v.push_back (paramKnob ({ kx, ry + 46, kw, 84 }, "Rate", sync ? "sDiv" : "sRate", "How long one trip along the shape takes."));
-        v.push_back (paramKnob ({ kx + kw, ry + 46, kw, 84 }, "Size", "sSize", "How big the shape is. Drag on the pad to move it."));
+        v.push_back (paramKnob ({ kx + kw, ry + 46, kw, 84 }, "Width", "sSize", "How wide the shape is. 100 % fills the pad from side to side."));
+        v.push_back (paramKnob ({ kx + kw * 2, ry + 46, kw, 84 }, "Height", "sSizeY", "How tall the shape is. 100 % fills the pad from bottom to top."));
         if (drawn)
         {
-            Ctl k; k.knob = true; k.area = { kx + kw * 2, ry + 46, kw, 84 }; k.text = "Smooth"; k.tip = "Rounds off the drawn path.";
+            Ctl k; k.knob = true; k.area = { kx + kw * 3, ry + 46, kw, 84 }; k.text = "Smooth"; k.tip = "Rounds off the drawn path.";
             k.get = [self] { return self->proc.drawSmooth; };
             k.set = [self] (float x) { self->proc.drawSmooth = jlimit (0.0f, 1.0f, x); self->proc.rebuildPath(); };
             k.value = [self] { return String (roundToInt (self->proc.drawSmooth * 100)) + " %"; };
@@ -988,8 +995,9 @@ std::vector<XYPadEditor::P> XYPadEditor::preview() const
     {
         const int s = (int) proc.value ("sShape");
         if (s == drawShape && ! proc.hasPath()) return pts;
-        const double half = proc.value ("sSize") * 0.5;
-        for (int i = 0; i <= 240; ++i) { const auto o = shapePoint (s, i / 240.0, &proc.path()); pts.push_back ({ (float) (c.x + o.x * half), (float) (c.y + o.y * half) }); }
+        const double w = proc.value ("sSize"), h = proc.value ("sSizeY");
+        const auto sc = shapeCentre (c, w, h);
+        for (int i = 0; i <= 240; ++i) { const auto o = shapePoint (s, i / 240.0, &proc.path()); pts.push_back ({ (float) (sc.x + o.x * w * 0.5), (float) (sc.y + o.y * h * 0.5) }); }
     }
     else if (m == lfo)
     {
@@ -1041,13 +1049,16 @@ void XYPadEditor::finishDrawing()
     float x0 = 1, y0 = 1, x1 = 0, y1 = 0;
     for (auto& q : pts) { x0 = jmin (x0, q.x); x1 = jmax (x1, q.x); y0 = jmin (y0, q.y); y1 = jmax (y1, q.y); }
     const P c ((x0 + x1) / 2, (y0 + y1) / 2);
-    const float half = jmax (0.025f, jmax (x1 - x0, y1 - y0) / 2);
+    const float hx = jmax (0.025f, (x1 - x0) / 2), hy = jmax (0.025f, (y1 - y0) / 2);
     std::vector<motion::Pt> raw;
-    for (auto& q : pts) raw.push_back ({ (q.x - c.x) / half, (q.y - c.y) / half });
+    for (auto& q : pts) raw.push_back ({ (q.x - c.x) / hx, (q.y - c.y) / hy });
     proc.setDrawn (std::move (raw));
     setParam ("x", c.x); setParam ("y", c.y);
-    auto* sz = proc.apvts.getParameter ("sSize");
-    sz->beginChangeGesture(); sz->setValueNotifyingHost (sz->convertTo0to1 (jlimit (0.05f, 1.0f, half * 2))); sz->endChangeGesture();
+    for (auto [id, v] : { std::pair<const char*, float> { "sSize", hx * 2 }, { "sSizeY", hy * 2 } })
+    {
+        auto* sz = proc.apvts.getParameter (id);
+        sz->beginChangeGesture(); sz->setValueNotifyingHost (sz->convertTo0to1 (jlimit (0.05f, 1.0f, v))); sz->endChangeGesture();
+    }
     say ("Path saved. Change the speed with Rate, and round it off with Smooth.");
 }
 

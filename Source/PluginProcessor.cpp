@@ -64,12 +64,14 @@ AudioProcessorValueTreeState::ParameterLayout XYPadProcessor::layout (const Stri
     l.add (std::make_unique<AudioParameterBool>   (ParameterID { "sSync", 1 }, "Shape Sync", true));
     l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "sRate", 1 }, "Shape Rate", rate, 0.25f, hz));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { "sDiv", 1 }, "Shape Division", divs, 1));
-    l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "sSize", 1 }, "Shape Size", NormalisableRange<float> (0.05f, 1), 0.7f, pct100));
+    l.add (std::make_unique<AudioParameterFloat>  (ParameterID { "sSize", 1 }, "Shape Width", NormalisableRange<float> (0.05f, 1), 0.7f, pct100));
     // 1.2: the X and Y macros' ends
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "xMin", 1 }, "X Macro Start", NormalisableRange<float> (0, 1), 0.0f, pct100));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "xMax", 1 }, "X Macro End", NormalisableRange<float> (0, 1), 1.0f, pct100));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "yMin", 1 }, "Y Macro Start", NormalisableRange<float> (0, 1), 0.0f, pct100));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "yMax", 1 }, "Y Macro End", NormalisableRange<float> (0, 1), 1.0f, pct100));
+    // 1.3
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "sSizeY", 1 }, "Shape Height", NormalisableRange<float> (0.05f, 1), 0.7f, pct100));
     return l;
 }
 
@@ -146,8 +148,9 @@ motion::Pt XYPadProcessor::motionTarget (int n, bool playStarted, bool noteOn, d
     const int s = (int) value ("sShape");
     if (s == drawShape && ! hasPath()) return centre;
     const auto o = shapePoint (s, tripPosition (trips, value ("sBoth") > 0.5f), &path());
-    const double half = value ("sSize") * 0.5;
-    return { centre.x + o.x * half, centre.y + o.y * half };
+    const double w = value ("sSize"), h = value ("sSizeY");
+    const auto c = shapeCentre (centre, w, h);
+    return { c.x + o.x * w * 0.5, c.y + o.y * h * 0.5 };
 }
 
 void XYPadProcessor::rebuildPath()

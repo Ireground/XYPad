@@ -104,10 +104,10 @@ struct EditorTest
         e.mouseDown (ev (e, ctls[1].area.getCentre())); e.mouseUp (ev (e, ctls[1].area.getCentre())); CHECK (p.mode() == 1);
         setv (p, "mode", 3); ctls = e.motionCtls();
         int drawBtn = -1, knob = -1;
-        for (int i = 0; i < (int) ctls.size(); ++i) { if (ctls[(size_t) i].icon == 207) drawBtn = i; if (ctls[(size_t) i].knob && ctls[(size_t) i].text == "Size") knob = i; }
+        for (int i = 0; i < (int) ctls.size(); ++i) { if (ctls[(size_t) i].icon == 207) drawBtn = i; if (ctls[(size_t) i].knob && ctls[(size_t) i].text == "Height") knob = i; }
         CHECK (drawBtn >= 0 && knob >= 0);
-        const float before = p.value ("sSize");
-        drag (e, ctls[(size_t) knob].area.getCentre(), ctls[(size_t) knob].area.getCentre() + Point<float> (0, -30)); CHECK (p.value ("sSize") > before + 0.1f);
+        const float before = p.value ("sSizeY"), w0 = p.value ("sSize");
+        drag (e, ctls[(size_t) knob].area.getCentre(), ctls[(size_t) knob].area.getCentre() + Point<float> (0, -30)); CHECK (p.value ("sSizeY") > before + 0.1f && p.value ("sSize") == w0);
         // draw freehand: pick Draw, draw a circle around the top right
         e.mouseDown (ev (e, ctls[(size_t) drawBtn].area.getCentre())); e.mouseUp (ev (e, ctls[(size_t) drawBtn].area.getCentre()));
         CHECK ((int) p.value ("sShape") == 7 && e.drawingOn());
@@ -116,7 +116,7 @@ struct EditorTest
         e.mouseDown (ev (e, at (0.9f, 0.7f)));
         for (int i = 1; i <= 60; ++i) { const float a = MathConstants<float>::twoPi * i / 60; e.mouseDrag (ev (e, at (0.7f + 0.2f * std::cos (a), 0.7f + 0.2f * std::sin (a)))); }
         e.mouseUp (ev (e, at (0.9f, 0.7f)));
-        CHECK (p.hasPath() && ! e.drawing); CHECK (std::abs (p.value ("x") - 0.7f) < 0.02f && std::abs (p.value ("sSize") - 0.4f) < 0.03f);
+        CHECK (p.hasPath() && ! e.drawing); CHECK (std::abs (p.value ("x") - 0.7f) < 0.02f && std::abs (p.value ("sSize") - 0.4f) < 0.03f && std::abs (p.value ("sSizeY") - 0.4f) < 0.03f);
         // straight lines: three clicks and a double-click make a triangle
         p.drawStyle = 1; e.drawing = true;
         for (auto q : { at (0.1f, 0.1f), at (0.5f, 0.9f), at (0.9f, 0.1f) }) { e.mouseDown (ev (e, q)); e.mouseUp (ev (e, q)); }
@@ -201,6 +201,15 @@ int main (int argc, char** argv)
             h.ppq = 0; playTo (m, h, 5.37, 480); playTo (m2, h2, 5.37, 97);
             CHECK (std::abs (m.live[0] - m2.live[0]) < 0.004 && std::abs (m.live[1] - m2.live[1]) < 0.004);
         }
+        // every shape at full width and height fills the whole pad, even with the centre in a corner, and never gets squashed on a wall
+        setv (m, "sSize", 1); setv (m, "sSizeY", 1); set (m, "x", 0.1f); set (m, "y", 0.15f); setv (m, "sDiv", 3);
+        for (int sh = 0; sh < 7; ++sh)
+        {
+            setv (m, "sShape", (float) sh); h.ppq = 0; double x0 = 1, x1 = 0, y0 = 1, y1 = 0; int onWall = 0, n = 0;
+            for (int k = 1; k <= 400; ++k) { playTo (m, h, k * 0.01, 480); const double x = m.live[0], y = m.live[1]; x0 = jmin (x0, x); x1 = jmax (x1, x); y0 = jmin (y0, y); y1 = jmax (y1, y); onWall += (x < 1e-4 || x > 1 - 1e-4 || y < 1e-4 || y > 1 - 1e-4); ++n; }
+            CHECK (x0 < 0.03 && x1 > 0.97 && y0 < 0.03 && y1 > 0.97); CHECK (onWall < n / 20);
+        }
+        set (m, "x", 0.5f); set (m, "y", 0.5f);
         // the ball: stays on the pad, and the same throw gives the same path
         setv (m, "mode", 2); setv (m, "bAccel", 0.8f);
         XYPadProcessor m3; Head h3; m3.setPlayHead (&h3); m3.prepareToPlay (48000, 64); set (m3, "glide", 0); setv (m3, "mode", 2); setv (m3, "bAccel", 0.8f);
